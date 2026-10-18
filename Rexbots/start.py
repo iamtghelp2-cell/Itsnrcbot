@@ -75,7 +75,7 @@ def resolve_target_topic(user_id: int, msg: Message, source_topic: int = None) -
         if source_topic in State.TOPIC_DIRECT_MAP[user_id]:
             return State.TOPIC_DIRECT_MAP[user_id][source_topic]
 
-    # 2. कीवर्ड आधारित मैपिंग
+    # 2. कीवर्ड आधारित मैपिंग (Hindi & Clean Substring Match)
     kw_map = State.TOPIC_KEYWORD_MAP.get(user_id, {})
     if kw_map:
         search_str = (msg.caption or msg.text or "").lower()
@@ -84,8 +84,11 @@ def resolve_target_topic(user_id: int, msg: Message, source_topic: int = None) -
         elif msg.document and getattr(msg.document, 'file_name', None):
             search_str += " " + msg.document.file_name.lower()
 
-        for keyword, t_id in kw_map.items():
-            if re.search(r'\b' + re.escape(keyword) + r'\b', search_str, re.IGNORECASE) or keyword in search_str:
+        # लंबे कीवर्ड्स को प्राथमिकता दें ताकि 'Maths (वीर बैच)' पहले मैच हो 'Maths' से
+        sorted_keywords = sorted(kw_map.items(), key=lambda x: len(x[0]), reverse=True)
+        for keyword, t_id in sorted_keywords:
+            clean_kw = keyword.lower().strip()
+            if clean_kw and clean_kw in search_str:
                 return t_id
 
     # 3. सोर्स टॉपिक या डिफ़ॉल्ट टॉपिक
@@ -281,7 +284,7 @@ async def set_topics_bulk(bot: Client, message: Message):
     mapping = {}
     for line in content.split("\n"):
         if ":" in line:
-            name, link = line.split(":", 1)
+            name, link = line.rsplit(":", 1)
             name = name.strip().lower()
             match = re.search(r"/(\d+)$", link.strip())
             if match:
@@ -368,7 +371,7 @@ async def view_thumb_cmd(bot: Client, message: Message):
     thumb = State.THUMBNAIL.get(message.from_user.id)
     if not thumb:
         return await message.reply_text("❌ आपका कोई कस्टम थंबनेल सेट नहीं है।")
-    await message.reply_photo(photo=thumb, caption="🖼️️ आपका वर्तमान थंबनेल")
+    await message.reply_photo(photo=thumb, caption="🖼 आपका वर्तमान थंबनेल")
 
 @Client.on_message(filters.command(["del_thumb"]) & filters.private)
 async def del_thumb_cmd(bot: Client, message: Message):
@@ -480,7 +483,7 @@ async def cancel_task(bot: Client, message: Message):
     State.IS_BUSY[message.from_user.id] = False
     await message.reply_text("🛑 <b>फॉरवर्डिंग टास्क को रोक दिया गया है।</b>", parse_mode=enums.ParseMode.HTML)
 
-# कैंसिल बटन क्लिक (Interface Button Click)
+# कैंसिल बटन क्लिक
 @Client.on_callback_query(filters.regex("^cancel_task$"))
 async def cancel_callback(bot: Client, query: CallbackQuery):
     user_id = query.from_user.id
@@ -571,17 +574,9 @@ async def universal_forwarder(bot: Client, message: Message):
     if to_msg_id < from_msg_id:
         to_msg_id = from_msg_id
 
-    # टारगेट चैट और फोरम सपोर्ट
+    # टारगेट चैट लोड
     dump_chat_id = await db.get_dump_chat(user_id) if hasattr(db, "get_dump_chat") else None
     target_chat = dump_chat_id if dump_chat_id else message.chat.id
-    is_forum = False
-    if target_chat != message.chat.id:
-        try:
-            t_obj = await bot.get_chat(target_chat)
-            if t_obj.type == enums.ChatType.SUPERGROUP and getattr(t_obj, 'is_forum', False):
-                is_forum = True
-        except Exception:
-            pass
 
     # यूजर सेशन लोड
     user_client = None
@@ -630,7 +625,9 @@ async def universal_forwarder(bot: Client, message: Message):
 
         source_topic = link_topic_id or getattr(msg, "message_thread_id", None)
         topic_to_post = resolve_target_topic(user_id, msg, source_topic)
-        final_topic_id = topic_to_post if (is_forum and target_chat != message.chat.id) else None
+        
+        # अगर टारगेट चैट पर्सनल नहीं है और टॉपिक मिला है तो सीधे पास करें
+        final_topic_id = topic_to_post if (target_chat != message.chat.id) else None
 
         # 1. टेक्स्ट मैसेज
         if media_type == "Text":
@@ -638,11 +635,19 @@ async def universal_forwarder(bot: Client, message: Message):
             kwargs = {"chat_id": target_chat, "text": new_text}
             if final_topic_id:
                 kwargs["message_thread_id"] = final_topic_id
+                kwargs["reply_to_message_id"] = final_topic_id
             try:
                 await bot.send_message(**kwargs)
                 success_count += 1
             except Exception as e:
-                logger.error(f"Text send failed: {e}")
+                # फॉलबैक (बिना थ्रेड आईडी)
+                try:
+                    kwargs.pop("message_thread_id", None)
+                    kwargs.pop("reply_to_message_id", None)
+                    await bot.send_message(**kwargs)
+                    success_count += 1
+                except Exception as ex:
+                    logger.error(f"Text send failed: {ex}")
             await asyncio.sleep(0.3)
             continue
 
@@ -657,6 +662,7 @@ async def universal_forwarder(bot: Client, message: Message):
             copy_kwargs["caption"] = new_caption
         if final_topic_id:
             copy_kwargs["message_thread_id"] = final_topic_id
+            copy_kwargs["reply_to_message_id"] = final_topic_id
 
         copied = False
         for cl in [bot, user_client]:
@@ -680,6 +686,7 @@ async def universal_forwarder(bot: Client, message: Message):
                 send_kwargs = {"chat_id": target_chat, "caption": new_caption}
                 if final_topic_id:
                     send_kwargs["message_thread_id"] = final_topic_id
+                    send_kwargs["reply_to_message_id"] = final_topic_id
 
                 # कस्टम थंबनेल डाउनलोड/अप्लाई
                 user_thumb = State.THUMBNAIL.get(user_id)
@@ -704,6 +711,16 @@ async def universal_forwarder(bot: Client, message: Message):
                 success_count += 1
             except Exception as dl_err:
                 logger.error(f"Download/Upload error on {current_id}: {dl_err}")
+                # अगर टॉपिक आईडी की वजह से एरर आया तो बिना टॉपिक के भेजने की कोशिश
+                try:
+                    send_kwargs.pop("message_thread_id", None)
+                    send_kwargs.pop("reply_to_message_id", None)
+                    if media_type == "Video":
+                        await bot.send_video(**send_kwargs, video=dl_file)
+                    elif media_type == "Document":
+                        await bot.send_document(**send_kwargs, document=dl_file)
+                except Exception:
+                    pass
             finally:
                 if os.path.exists(temp_path):
                     shutil.rmtree(temp_path, ignore_errors=True)
