@@ -8,7 +8,7 @@
 # GitHub: https://github.com/LastPerson07
 # ========================================================
 
-FROM python:3.10.13-slim-bullseye
+FROM python:3.10-slim-bookworm
 
 # Prevent Python from creating .pyc files
 ENV PYTHONDONTWRITEBYTECODE=1
